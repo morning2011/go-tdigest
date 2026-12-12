@@ -27,6 +27,7 @@ package tdigest
 import (
 	"fmt"
 	"math"
+	"math/big"
 )
 
 // TDigest is a quantile approximation data structure.
@@ -428,39 +429,115 @@ func (t *TDigest) TrimmedMean(p1, p2 float64) float64 {
 		panic("p1 must be lower than p2")
 	}
 
+	// Trim boundaries are positions in the accumulated observation count.
+	// Centroid i occupies the count block [currCount, nextCount); the part
+	// of that block overlapping [minCount, maxCount] is the centroid's
+	// contribution, weighted by the overlapping count. When a boundary
+	// falls inside a centroid this keeps the corresponding partial
+	// observation contribution instead of dropping or whole-including it.
 	minCount := p1 * float64(t.count)
 	maxCount := p2 * float64(t.count)
 
-	var trimmedSum, trimmedCount, currCount float64
+	// Accumulate the weighted expectation at extended precision. The old
+	// implementation summed count*mean directly in float64: for observations
+	// near math.MaxFloat64 the products and their sum overflowed to Inf,
+	// and mixed signs produced Inf + -Inf = NaN, even though the trimmed
+	// mean itself was a finite, representable value. A high-precision
+	// accumulator keeps every product and partial sum in range (big.Float
+	// has no fixed exponent bound) and preserves full accuracy through
+	// positive/negative cancellation, so the result is invariant to the
+	// measurement unit and stays within 1e-14 relative error whenever the
+	// true mean is representable. Observed values are never scaled down or
+	// clamped; only the arithmetic precision changes.
+	sum := new(big.Float).SetPrec(trimmedMeanPrecision)
+	weightSum := new(big.Float).SetPrec(trimmedMeanPrecision)
+	currCount := 0.0
+	containsNonFinite := false
+
 	for i, mean := range t.summary.means {
 		count := float64(t.summary.counts[i])
-
 		nextCount := currCount + count
-		if nextCount <= minCount {
-			currCount = nextCount
-			continue
-		}
-
-		if currCount < minCount {
-			count = nextCount - minCount
-		}
-		if nextCount > maxCount {
-			count -= nextCount - maxCount
-		}
-
-		trimmedSum += count * mean
-		trimmedCount += count
-
-		if nextCount >= maxCount {
-			break
+		weight := trimOverlapWeight(currCount, nextCount, minCount, maxCount)
+		if weight > 0 {
+			if math.IsNaN(mean) || math.IsInf(mean, 0) {
+				// big.Float cannot represent NaN/Inf; fall back to float64
+				// propagation for degenerate (non-finite) observations.
+				containsNonFinite = true
+			} else {
+				weightValue := new(big.Float).SetPrec(trimmedMeanPrecision).SetFloat64(weight)
+				meanValue := new(big.Float).SetPrec(trimmedMeanPrecision).SetFloat64(mean)
+				contribution := new(big.Float).SetPrec(trimmedMeanPrecision).Mul(weightValue, meanValue)
+				sum.Add(sum, contribution)
+				weightSum.Add(weightSum, weightValue)
+			}
 		}
 		currCount = nextCount
 	}
 
+	if containsNonFinite {
+		return t.trimmedMeanFloat64(minCount, maxCount)
+	}
+	if weightSum.Sign() == 0 {
+		return 0
+	}
+
+	result := new(big.Float).SetPrec(trimmedMeanPrecision).Quo(sum, weightSum)
+	mean, _ := result.Float64()
+	return mean
+}
+
+// trimmedMeanPrecision is the binary precision used for the trimmed
+// expectation accumulation. It is far above float64's 53 bits, so the
+// final conversion rounds the exact weighted expectation to the nearest
+// float64 and cancellation cannot eat the required 1e-14 relative margin.
+const trimmedMeanPrecision = 128
+
+// trimmedMeanFloat64 is the overflow-safe float64 fallback used when a
+// contributing centroid mean is itself non-finite. It normalizes each
+// contribution by its share of the included weight (so no count*mean
+// product can overflow for finite inputs) and uses Kahan compensated
+// summation.
+func (t *TDigest) trimmedMeanFloat64(minCount, maxCount float64) float64 {
+	var trimmedCount, currCount float64
+	for i := range t.summary.means {
+		count := float64(t.summary.counts[i])
+		nextCount := currCount + count
+		trimmedCount += trimOverlapWeight(currCount, nextCount, minCount, maxCount)
+		currCount = nextCount
+	}
 	if trimmedCount == 0 {
 		return 0
 	}
-	return trimmedSum / trimmedCount
+
+	var trimmedSum, compensation float64
+	currCount = 0
+	for i, mean := range t.summary.means {
+		count := float64(t.summary.counts[i])
+		nextCount := currCount + count
+		weight := trimOverlapWeight(currCount, nextCount, minCount, maxCount)
+		if weight > 0 {
+			term := (weight / trimmedCount) * mean
+			y := term - compensation
+			nextSum := trimmedSum + y
+			compensation = (nextSum - trimmedSum) - y
+			trimmedSum = nextSum
+		}
+		currCount = nextCount
+	}
+	return trimmedSum
+}
+
+// trimOverlapWeight returns the overlap length, in observation-count units,
+// between a centroid's count block [start, end) and the trim window
+// [low, high]. A trim boundary inside a centroid therefore contributes
+// exactly the overlapping partial count at that centroid's mean.
+func trimOverlapWeight(start, end, low, high float64) float64 {
+	overlapStart := math.Max(start, low)
+	overlapEnd := math.Min(end, high)
+	if overlapEnd <= overlapStart {
+		return 0
+	}
+	return overlapEnd - overlapStart
 }
 
 func estimateCapacity(compression float64) int {
