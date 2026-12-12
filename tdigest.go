@@ -298,6 +298,13 @@ func (t *TDigest) MergeDestructive(other *TDigest) (err error) {
 
 // CDF computes the fraction in which all samples are less than
 // or equal to the given value.
+//
+// Each centroid is treated as if its weight were uniformly distributed
+// over the interval spanning from the midpoint with the previous
+// centroid to the midpoint with the next one. Values below the first
+// centroid's mean yield 0 and values at or above the last centroid's
+// mean yield 1, so the returned estimate is always within [0, 1] and
+// grows monotonically as value increases.
 func (t *TDigest) CDF(value float64) float64 {
 	if t.summary.Len() == 0 {
 		return math.NaN()
@@ -308,33 +315,59 @@ func (t *TDigest) CDF(value float64) float64 {
 		return 1
 	}
 
-	// We have at least 2 centroids
-	left := (t.summary.Mean(1) - t.summary.Mean(0)) / 2
-	right := left
-	tot := 0.0
+	// We have at least 2 centroids.
+	firstMean := t.summary.Mean(0)
+	if value < firstMean {
+		return 0
+	}
 
-	for i := 1; i < t.summary.Len()-1; i++ {
-		prevMean := t.summary.Mean(i - 1)
-		if value < prevMean+right {
-			v := (tot + float64(t.summary.Count(i-1))*interpolate(value, prevMean-left, prevMean+right)) / float64(t.Count())
-			if v > 0 {
-				return v
-			}
-			return 0
+	lastMean := t.summary.Mean(t.summary.Len() - 1)
+	if value >= lastMean {
+		return 1
+	}
+
+	totalWeight := float64(t.Count())
+	cumWeight := 0.0
+
+	for i := 0; i < t.summary.Len(); i++ {
+		mean := t.summary.Mean(i)
+		weight := float64(t.summary.Count(i))
+
+		// The centroid's mass is spread over [mean-left, mean+right),
+		// where each bound is the midpoint with the neighboring centroid.
+		left := 0.0
+		if i > 0 {
+			left = (mean - t.summary.Mean(i-1)) / 2
+		}
+		right := 0.0
+		if i < t.summary.Len()-1 {
+			right = (t.summary.Mean(i+1) - mean) / 2
 		}
 
-		tot += float64(t.summary.Count(i - 1))
-		left = right
-		right = (t.summary.Mean(i+1) - t.summary.Mean(i)) / 2
+		if value < mean+right {
+			// Guard against zero-width intervals, which can happen when
+			// adjacent centroids share the same mean.
+			var fraction float64
+			if left+right > 0 {
+				fraction = (value - (mean - left)) / (left + right)
+			}
+			if fraction < 0 {
+				fraction = 0
+			} else if fraction > 1 {
+				fraction = 1
+			}
+			cdf := (cumWeight + weight*fraction) / totalWeight
+			if cdf < 0 {
+				return 0
+			} else if cdf > 1 {
+				return 1
+			}
+			return cdf
+		}
+
+		cumWeight += weight
 	}
 
-	// last centroid, the summary length is at least two
-	aIdx := t.summary.Len() - 2
-	aMean := t.summary.Mean(aIdx)
-	if value < aMean+right {
-		aCount := float64(t.summary.Count(aIdx))
-		return (tot + aCount*interpolate(value, aMean-left, aMean+right)) / float64(t.Count())
-	}
 	return 1
 }
 
@@ -356,10 +389,6 @@ func (t *TDigest) Clone() *TDigest {
 func (t *TDigest) Reset() {
 	t.summary.Reset()
 	t.count = 0
-}
-
-func interpolate(x, x0, x1 float64) float64 {
-	return (x - x0) / (x1 - x0)
 }
 
 // ForEachCentroid calls the specified function for each centroid.
